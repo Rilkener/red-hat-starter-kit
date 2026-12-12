@@ -206,6 +206,28 @@ EOF
   fi
 
   #-------------------------------------------------------------------------------
+  # LOGROTATE (gzip)
+  #-------------------------------------------------------------------------------
+  if confirm 'Enable gzip compression in /etc/logrotate.conf?' &&
+    { rpm -q logrotate gzip >/dev/null || dnf -q -y install logrotate gzip; }; then
+    # Only inspect global defaults before the first include or per-log rule.
+    if [[ ! -s /etc/logrotate.conf ]]; then
+      echo '[!] /etc/logrotate.conf is missing or empty. Skipping compression.' >&2
+    elif defaults=$(sed -E '/^[[:space:]]*(include[[:space:]=]|["\/~{])/Q' /etc/logrotate.conf); then
+      # Prefer the last active directive over the commented package default.
+      setting=$(grep -En '^[[:space:]]*(no)?compress[[:space:]]*$' <<< "$defaults" | tail -n 1) || setting=
+      if [[ $setting =~ :[[:space:]]*compress ]]; then
+        echo 'Logrotate compression is already enabled.'
+      elif [[ -n $setting ]] ||
+        setting=$(grep -nm1 '^[[:space:]]*#[[:space:]]*compress[[:space:]]*$' <<< "$defaults"); then
+        sed -i --follow-symlinks "${setting%%:*}c compress" /etc/logrotate.conf
+      else
+        sed -i --follow-symlinks '1i compress' /etc/logrotate.conf
+      fi
+    fi
+  fi
+
+  #-------------------------------------------------------------------------------
   # DEVELOPMENT TOOLS
   #-------------------------------------------------------------------------------
   check_yes_no 'dnf -q -y groupinstall "Development Tools"'
