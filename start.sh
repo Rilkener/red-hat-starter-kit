@@ -20,10 +20,58 @@ confirm() {
   done
 }
 
+offer_swapfile() (
+  local available_kib
+  if [[ -e /swapfile || -L /swapfile ]]; then
+    echo '[!] /swapfile already exists. Skipping swap creation.' >&2
+    return 0
+  fi
+  if [[ -e /etc/fstab ]] && ! awk '$1 !~ /^#/ && $3 == "swap" { exit 1 }' /etc/fstab; then
+    echo '[!] Check the existing swap configuration in /etc/fstab. Skipping swap creation.' >&2
+    return 0
+  fi
+
+  # Leave at least 1 GiB free for the updates that follow.
+  available_kib=$(df -k --output=avail / | awk 'NR == 2 { print $1 }')
+  if (( available_kib < 3 * 1024 * 1024 )); then
+    echo '[!] Creating swap requires 3 GiB free on /. Skipping swap creation.' >&2
+    return 0
+  fi
+  confirm 'Create a 2 GiB swap file at /swapfile and enable it now and at boot?' || return 0
+
+  # Never overwrite an existing file, even if it appeared during the prompt.
+  umask 077
+  set -o noclobber
+  : > /swapfile || return 1
+  trap 'rm -- /swapfile' EXIT
+  chmod 600 /swapfile || return 1
+  dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress || return 1
+  mkswap /swapfile || return 1
+  swapon /swapfile || return 1
+  trap - EXIT
+
+  if ! printf '\n/swapfile none swap defaults,nofail 0 0\n' >> /etc/fstab; then
+    echo '[!] Swap is active, but could not be saved in /etc/fstab.' >&2
+    return 1
+  fi
+  systemctl daemon-reload && echo -e "[\e[92mOK\e[0m]"
+)
+
 if [ "$(whoami)" = root ]; then
   # shellcheck source=/dev/null
   . /etc/os-release
   RHEL_MAJOR=${VERSION_ID%%.*}
+
+  #-------------------------------------------------------------------------------
+  # SWAP (up to 1 GiB of RAM, before the first DNF transaction)
+  #-------------------------------------------------------------------------------
+  if awk '
+    /^MemTotal:/  { low_ram = ($2 > 0 && $2 <= 1048576) }
+    /^SwapTotal:/ { no_swap = ($2 == 0) }
+    END { exit !(low_ram && no_swap) }
+  ' /proc/meminfo; then
+    offer_swapfile
+  fi
 
   #-------------------------------------------------------------------------------
   # UPDATE
