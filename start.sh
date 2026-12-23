@@ -274,7 +274,7 @@ EOF
   check_yes_no 'dnf -q -y install rsync'
   check_yes_no 'dnf -q -y install mc'
   check_yes_no 'dnf -q -y install tmux'
-  check_yes_no 'dnf -q -y install plocate && updatedb'
+  check_yes_no 'dnf -q -y install /usr/bin/locate && updatedb'
   check_yes_no 'dnf -q -y install httpd-tools'
   check_yes_no 'dnf -q -y install lrzsz'
   check_yes_no 'dnf -q -y install s-nail'
