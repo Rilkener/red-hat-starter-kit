@@ -57,6 +57,69 @@ offer_swapfile() (
   systemctl daemon-reload && echo -e "[\e[92mOK\e[0m]"
 )
 
+ensure_string_match() {
+  local boot_kernel
+  if [[ ! -d /sys/module/xt_string ]] && ! modprobe -q xt_string; then
+    dnf -q -y install "kernel-modules-extra-$(uname -r)" && modprobe xt_string || return 1
+  fi
+  [[ -d /sys/module/ts_bm ]] || modprobe ts_bm || return 1
+
+  # The earlier DNF upgrade may have installed a different kernel for the next boot.
+  if command -v grubby >/dev/null && boot_kernel=$(grubby --default-kernel); then
+    boot_kernel=${boot_kernel##*/vmlinuz-}
+    if [[ $boot_kernel != "$(uname -r)" && -d /lib/modules/$boot_kernel ]]; then
+      modinfo -k "$boot_kernel" xt_string >/dev/null 2>&1 ||
+        dnf -q -y install "kernel-modules-extra-$boot_kernel" || return 1
+    fi
+  fi
+}
+
+prepare_forward_rules() {
+  local iface net pattern
+  local -a patterns=() interfaces=() rules=()
+  FORWARD_RULES=
+
+  if confirm 'Block BitTorrent in forwarded IPv4 traffic by keyword? Encrypted traffic may pass.'; then
+    patterns+=(info_hash announce torrent 'announce.php?passkey=' .torrent 'peer_id='
+      'BitTorrent protocol' BitTorrent)
+  fi
+  if confirm 'Drop forwarded IPv4 packets containing "Eset"? This can break ESET updates.'; then
+    patterns+=(Eset)
+  fi
+
+  if confirm 'Block forwarding to private IPv4 networks (RFC 1918) via public WAN interfaces?'; then
+    if command -v ip >/dev/null; then
+      ip -brief -4 address show
+    else
+      ls /sys/class/net
+    fi
+    read -r -p 'Public WAN interfaces (space-separated, Enter to skip): ' -a interfaces
+    for iface in "${interfaces[@]}"; do
+      # Only accept literal interface names. A trailing "+" would match a prefix.
+      if [[ ! $iface =~ ^[[:alnum:]_][[:alnum:]_.-]*$ || $iface == lo || ! -d /sys/class/net/$iface ]]; then
+        echo "[!] Skipping invalid WAN interface: $iface" >&2
+        continue
+      fi
+      for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+        rules+=("-A FORWARD -o $iface -d $net -j DROP")
+      done
+    done
+  fi
+
+  if (( ${#patterns[@]} )); then
+    if ensure_string_match; then
+      for pattern in "${patterns[@]}"; do
+        rules+=("-A FORWARD -m string --string \"$pattern\" --algo bm --to 65535 -j DROP")
+      done
+    else
+      echo '[!] String matching unavailable. Skipping packet string filters.' >&2
+    fi
+  fi
+  if (( ${#rules[@]} )); then
+    printf -v FORWARD_RULES '%s\n' "${rules[@]}"
+  fi
+}
+
 if [ "$(whoami)" = root ]; then
   # shellcheck source=/dev/null
   . /etc/os-release
@@ -85,8 +148,8 @@ if [ "$(whoami)" = root ]; then
   if confirm \
 'Replace firewalld with iptables-services and install the default rules?'; then
     if dnf -q -y install iptables-services; then
-      # Здесь НОВАЯ система, поэтому конфиг iptables просто перезатираем
-      if cat >/etc/sysconfig/iptables <<'EOF'
+      prepare_forward_rules
+      IPTABLES_CONFIG=$(cat <<EOF
 *filter
 :INPUT ACCEPT [0:0]
 :FORWARD ACCEPT [0:0]
@@ -107,12 +170,17 @@ if [ "$(whoami)" = root ]; then
 # Остальное — рубим
 -A INPUT -j REJECT --reject-with icmp-host-prohibited
 
-COMMIT
+${FORWARD_RULES}COMMIT
 EOF
-      then
-        if dnf -q -y remove firewalld; then
-          systemctl enable --now iptables && echo -e "[\e[92mOK\e[0m]"
-        fi
+      )
+      if ! iptables-restore --test <<< "$IPTABLES_CONFIG"; then
+        echo '[!] Invalid iptables rules. Keeping the current firewall.' >&2
+      elif systemctl is-active --quiet iptables &&
+        ! confirm 'Replace active and saved iptables rules now? New SSH connections will require port 22.'; then
+        echo 'Keeping the current iptables rules.'
+      elif printf '%s\n' "$IPTABLES_CONFIG" >/etc/sysconfig/iptables &&
+        dnf -q -y remove firewalld && systemctl enable iptables; then
+        systemctl reload-or-restart iptables && echo -e "[\e[92mOK\e[0m]"
       fi
     fi
   fi
